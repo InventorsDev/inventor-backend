@@ -1,6 +1,8 @@
 import {
   BadRequestException,
   ConflictException,
+  forwardRef,
+  HttpException,
   Inject,
   Injectable,
   InternalServerErrorException,
@@ -21,6 +23,7 @@ import { SessionService } from './sessions.service';
 import { LeadAssignmentService } from './lead-assignment.service';
 import type { LeadAssignmentCreateDto } from 'src/users/dto/lead-assignment.dto';
 import { LeadAuditService } from './lead-audit.service';
+import { UsersService } from 'src/users/users.service';
 
 export interface CreateCandidate {
   email: string;
@@ -41,6 +44,8 @@ export class CandidateService {
     private readonly sessionService: SessionService,
     private readonly leadAssignmentService: LeadAssignmentService,
     private readonly leadAuditService: LeadAuditService,
+    @Inject(forwardRef(() => UsersService))
+    private readonly usersService: UsersService,
   ) {}
 
   async getAllSessionCandidates(
@@ -85,15 +90,20 @@ export class CandidateService {
   }
 
   async isExistingCandidates(email: string, sessId: string): Promise<boolean> {
+    const normalizedEmail = email.trim().toLowerCase();
     const sessionId = new mongoose.Types.ObjectId(sessId);
-    const activeSessionCandidates =
-      await this.getAllSessionCandidates(sessionId);
-    for (const candidate of activeSessionCandidates) {
-      if (email === candidate.email) {
-        return true;
-      }
-    }
-    return false;
+    const exists = await this.leadCandidateRepo.exists({
+      sessionId,
+      email: normalizedEmail,
+      status: {
+        $in: [
+          LeadCandidateStatus.INVITED,
+          LeadCandidateStatus.PENDING,
+          LeadCandidateStatus.ASSIGNED,
+        ],
+      },
+    });
+    return Boolean(exists);
   }
 
   async createCandidate(data: CreateCandidate): Promise<LeadCandidateDocument> {
@@ -126,6 +136,18 @@ export class CandidateService {
       ) {
         throw new ConflictException(
           'candidate cannot be approved from this status',
+        );
+      }
+      // ensure candidate has an active user account before approving
+      if (!candidate.userId) {
+        throw new ConflictException('Candidate has no associated user account');
+      }
+      const isUserActive = await this.usersService.isUserActive(
+        candidate.userId.toString(),
+      );
+      if (!isUserActive) {
+        throw new ConflictException(
+          'Candidate has not completed account registration',
         );
       }
       // validate session
@@ -183,6 +205,12 @@ export class CandidateService {
         throw new ConflictException('Candidate can no longer be approved');
       }
 
+      // upgrade approved user's role to LEAD
+      await this.usersService.promoteUserToLead(
+        candidate.userId.toString(),
+        candidate.recommendedFor,
+      );
+
       // mark all other candidates as rejected
       const result = await this.leadCandidateRepo.updateMany(
         {
@@ -218,6 +246,9 @@ export class CandidateService {
         action: AuditLogActions.ASSIGNED,
       });
     } catch (e) {
+      if (e instanceof HttpException) {
+        throw e;
+      }
       this.logger.error('failed to perform transaction', e);
       throw new InternalServerErrorException(
         `Failed to perform transactio: ${e}`,
@@ -324,5 +355,45 @@ export class CandidateService {
     } catch (e) {
       throw new InternalServerErrorException('Unable to update data');
     }
+  }
+
+  async markCandidateInvitationAccepted(
+    candidateId: string,
+    acceptedAt: Date = new Date(),
+  ): Promise<boolean> {
+    if (!mongoose.isValidObjectId(candidateId)) {
+      throw new BadRequestException('Invalid candidate id');
+    }
+    const result = await this.leadCandidateRepo.updateOne(
+      {
+        _id: new mongoose.Types.ObjectId(candidateId),
+        status: LeadCandidateStatus.INVITED,
+      },
+      {
+        $set: {
+          status: LeadCandidateStatus.PENDING,
+          acceptedAt,
+        },
+      },
+    );
+    return result.modifiedCount > 0;
+  }
+
+  async markCandidateInvitationDeclined(candidateId: string): Promise<boolean> {
+    if (!mongoose.isValidObjectId(candidateId)) {
+      throw new BadRequestException('Invalid candidate id');
+    }
+    const result = await this.leadCandidateRepo.updateOne(
+      {
+        _id: new mongoose.Types.ObjectId(candidateId),
+        status: LeadCandidateStatus.INVITED,
+      },
+      {
+        $set: {
+          status: LeadCandidateStatus.WITHDRAWN,
+        },
+      },
+    );
+    return result.modifiedCount > 0;
   }
 }
