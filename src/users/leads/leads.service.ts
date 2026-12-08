@@ -52,6 +52,7 @@ export class LeadsService {
     if (!mongoose.isValidObjectId(data.sessionId)) {
       throw new BadRequestException('corrupt session id');
     }
+    const normalizedEmail = data.email.trim().toLowerCase();
     this.logger.debug('1. Validated ID');
     const sessionId = new mongoose.Types.ObjectId(data.sessionId);
     const isSessionActive =
@@ -62,12 +63,11 @@ export class LeadsService {
     ).includes(data.position);
     this.logger.debug('3. Validated Role');
     //using this check instead of findByEmail because that throws an error if no user is found
-    const userExists: boolean = await this.userService.checkUserExists(
-      data.email,
-    );
+    const userExists: boolean =
+      await this.userService.checkUserExists(normalizedEmail);
     const isExistingCandidate: boolean =
       await this.candidateService.isExistingCandidates(
-        data.email,
+        normalizedEmail,
         data.sessionId,
       );
     this.logger.debug('4. Searched for existing User');
@@ -78,7 +78,7 @@ export class LeadsService {
     this.logger.debug('5. Creating candidate');
     const createdCandidate = await this.candidateService.createCandidate({
       sessionId: data.sessionId,
-      email: data.email,
+      email: normalizedEmail,
       recommendedBy: adminId,
       recommendedFor: data.position,
     });
@@ -99,7 +99,7 @@ export class LeadsService {
     let userId: string;
     let mailSent: boolean = false;
     if (userExists) {
-      const user = await this.userService.findByEmailWithId(data.email);
+      const user = await this.userService.findByEmailWithId(normalizedEmail);
       userId = user._id.toString();
       this.logger.debug('8. Sending mail to exisiting user');
       //TODO:  send mail/notification to user
@@ -113,6 +113,7 @@ export class LeadsService {
             user: user.basicInfo.firstName,
             position: data.position,
             school: getSession.name,
+            sessionYear: schoolYear,
             sessionDate: sessionString,
           },
         });
@@ -138,7 +139,7 @@ export class LeadsService {
       };
       this.logger.debug('mail metadata: ', inviteMailVariables);
       this.logger.debug('8. Sending mail to new user');
-      const { message, id } = await this.userService.inviteLead(data.email, {
+      const { id } = await this.userService.inviteLead(normalizedEmail, {
         ...inviteMailVariables,
         registrationLink,
         declineLink,

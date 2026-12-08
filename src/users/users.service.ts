@@ -449,6 +449,7 @@ export class UsersService {
       throw new BadRequestException('lead email not provided');
     }
     const sanitizedEmail = email.trim().toLowerCase();
+    const isLeadNomination = Object.keys(metadata).length > 0;
     this.logger.log(`Inviting lead ${sanitizedEmail}`);
 
     const existing = await this.userModel
@@ -467,7 +468,7 @@ export class UsersService {
     const userHandle = await (this.userModel as any).generateUserHandle(
       sanitizedEmail,
     );
-    let token: TokenDocument;
+    let token: TokenDocument | undefined;
     let newUser: UserDocument;
     try {
       newUser = await this.userModel.create({
@@ -476,13 +477,15 @@ export class UsersService {
         basicInfo: { firstName: '', lastName: '' },
         professionalInfo: { jobTitle: '', company: '', yearsOfExperience: 0 },
         contactInfo: { other: [] },
-        role: [UserRole.LEAD],
+        role: [isLeadNomination ? UserRole.USER : UserRole.LEAD],
         joinMethod: RegistrationMethod.INVITATION,
         status: UserStatus.PENDING,
         userHandle,
       });
 
-      token = await this.generateRandomToken(sanitizedEmail);
+      if (!isLeadNomination) {
+        token = await this.generateRandomToken(sanitizedEmail);
+      }
     } catch (err) {
       this.logger.error(
         `Failed to register lead ${sanitizedEmail}`,
@@ -491,11 +494,9 @@ export class UsersService {
       throw new UnprocessableEntityException('failed to register user');
     }
 
-    // add the token as a link
-    const invite_link = `${this.configService.get<string>('BASE_URL')}/users/invite/complete-invite?token=${token.token}`;
-
     // send mail to user
-    if (Object.keys(metadata).length === 0) {
+    if (!isLeadNomination && token) {
+      const invite_link = `${this.configService.get<string>('BASE_URL')}/users/invite/complete-invite?token=${token.token}`;
       await sendMail({
         to: sanitizedEmail,
         from: EmailFromType.HELLO,
@@ -512,9 +513,10 @@ export class UsersService {
         subject: metadata.subject || 'INVENTORS COMMUNITY: Lead Invitation',
         template: getMailTemplate().leadNominationNewUser,
         templateVariables: {
-          registrationLink: metadata.registrationLink || invite_link,
+          registrationLink: metadata.registrationLink,
           position: metadata.position,
           school: metadata.school,
+          sessionYear: metadata.sessionYear,
           sessionDate: metadata.sessionString,
           declineLink: metadata.declineLink,
         },
@@ -548,56 +550,120 @@ export class UsersService {
     return `${email} application has been rejected`;
   }
 
+  async isPendingUser(email: string): Promise<boolean> {
+    const normalizedEmail = email.trim().toLowerCase();
+    const exists = await this.userModel.exists({
+      email: normalizedEmail,
+      status: UserStatus.PENDING,
+    });
+    return Boolean(exists);
+  }
+
+  async isUserActive(userId: string): Promise<boolean> {
+    if (!Types.ObjectId.isValid(userId)) {
+      return false;
+    }
+    const exists = await this.userModel.exists({
+      _id: new Types.ObjectId(userId),
+      status: UserStatus.ACTIVE,
+    });
+    return Boolean(exists);
+  }
+
+  async deletePendingUser(email: string): Promise<boolean> {
+    const normalizedEmail = email.trim().toLowerCase();
+    const result = await this.userModel.deleteOne({
+      email: normalizedEmail,
+      status: UserStatus.PENDING,
+    });
+    return result.deletedCount > 0;
+  }
+
+  async promoteUserToLead(
+    userId: string,
+    leadPosition?: string,
+  ): Promise<void> {
+    if (!Types.ObjectId.isValid(userId)) {
+      throw new BadRequestException('Invalid user id');
+    }
+    const update: Record<string, unknown> = {
+      $addToSet: { role: UserRole.LEAD },
+    };
+    if (leadPosition) {
+      update.$set = { leadPosition };
+    }
+    await this.userModel.findByIdAndUpdate(userId, update).exec();
+  }
+
+  async activatePendingUserProfile(
+    email: string,
+    data: UserInviteDto,
+    role: UserRole = UserRole.USER,
+  ): Promise<{ userId: string; email: string }> {
+    const normalizedEmail = email.trim().toLowerCase();
+    const hashedPassword = await BcryptUtil.generateHash(data.password);
+
+    const updateFields: Record<string, unknown> = {
+      password: hashedPassword,
+      role: [role],
+      status: UserStatus.ACTIVE,
+      emailVerification: true,
+      joinMethod: RegistrationMethod.INVITATION,
+      'basicInfo.firstName': data.firstName,
+      'basicInfo.lastName': data.lastName,
+    };
+
+    if (data.deviceId !== undefined) updateFields.deviceId = data.deviceId;
+    if (data.deviceToken !== undefined)
+      updateFields.deviceToken = data.deviceToken;
+    if (data.photo !== undefined) updateFields.photo = data.photo;
+    if (data.gender !== undefined)
+      updateFields['basicInfo.gender'] = data.gender;
+    if (data.age !== undefined) updateFields['basicInfo.age'] = data.age;
+    if (data.jobTitle !== undefined)
+      updateFields['professionalInfo.jobTitle'] = data.jobTitle;
+    if (data.company !== undefined)
+      updateFields['professionalInfo.company'] = data.company;
+    if (data.yearsOfExperience !== undefined)
+      updateFields['professionalInfo.yearsOfExperience'] =
+        data.yearsOfExperience;
+    if (data.technologies !== undefined)
+      updateFields['professionalInfo.technologies'] = data.technologies;
+    if (data.linkedinUrl !== undefined)
+      updateFields['contactInfo.linkedInUrl'] = data.linkedinUrl;
+    if (data.githubUrl !== undefined)
+      updateFields['contactInfo.github'] = data.githubUrl;
+    if (data.phone !== undefined)
+      updateFields['contactInfo.phone'] = data.phone;
+
+    const updatedUser = await this.userModel
+      .findOneAndUpdate(
+        { email: normalizedEmail, status: UserStatus.PENDING },
+        { $set: updateFields },
+        { new: true },
+      )
+      .select('_id')
+      .exec();
+
+    if (!updatedUser) {
+      throw new BadRequestException('No pending user found');
+    }
+
+    this.logger.log(`Profile completed for ${normalizedEmail}`);
+    return { userId: updatedUser._id.toString(), email: normalizedEmail };
+  }
+
   // complete profile link
   async completeProfile(data: UserInviteDto, token: string): Promise<string> {
-    // Round 1: token validation and password hash are independent
-    const [tokenDoc, hashedPassword] = await Promise.all([
-      this.inviteTokenModel.findOne({ token }),
-      BcryptUtil.generateHash(data.password),
-    ]);
+    const tokenDoc = await this.inviteTokenModel.findOne({ token });
 
     if (!tokenDoc || tokenDoc.used || tokenDoc.expiresAt < new Date()) {
       throw new BadRequestException('Token is invalid or expired');
     }
 
-    // Round 2: user lookup depends on tokenDoc.email
-    const user = await this.userModel
-      .findOne({ email: tokenDoc.email.toLowerCase() })
-      .select('status');
+    await this.activatePendingUserProfile(tokenDoc.email, data, UserRole.LEAD);
+    await this.inviteTokenModel.findByIdAndUpdate(tokenDoc._id, { used: true });
 
-    if (!user || user.status !== UserStatus.PENDING) {
-      throw new BadRequestException('No pending user found');
-    }
-
-    // Round 3: single atomic doc write (embedded profile) + token burn
-    await Promise.all([
-      this.userModel.findByIdAndUpdate(user._id, {
-        $set: {
-          password: hashedPassword,
-          role: [UserRole.LEAD],
-          status: UserStatus.ACTIVE,
-          emailVerification: true,
-          joinMethod: RegistrationMethod.INVITATION,
-          deviceId: data.deviceId,
-          deviceToken: data.deviceToken,
-          photo: data.photo,
-          'basicInfo.firstName': data.firstName,
-          'basicInfo.lastName': data.lastName,
-          'basicInfo.gender': data.gender,
-          'basicInfo.age': data.age,
-          'professionalInfo.jobTitle': data.jobTitle,
-          'professionalInfo.company': data.company,
-          'professionalInfo.yearsOfExperience': data.yearsOfExperience,
-          'professionalInfo.technologies': data.technologies,
-          'contactInfo.linkedInUrl': data.linkedinUrl,
-          'contactInfo.github': data.githubUrl,
-          'contactInfo.phone': data.phone,
-        },
-      }),
-      this.inviteTokenModel.findByIdAndUpdate(tokenDoc._id, { used: true }),
-    ]);
-
-    this.logger.log(`Profile completed for ${tokenDoc.email}`);
     return 'profile completed successfully';
   }
 
