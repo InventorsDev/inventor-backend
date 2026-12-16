@@ -5,6 +5,7 @@ import { LeadAuditService } from './lead-audit.service';
 import { LeadAssignmentService } from './lead-assignment.service';
 import { CandidateService } from './candidate.service';
 import { SessionService } from './sessions.service';
+import { UsersService } from 'src/users/users.service';
 
 describe('CandidateService', () => {
   let service: CandidateService;
@@ -21,6 +22,7 @@ describe('CandidateService', () => {
         { provide: SessionService, useValue: {} },
         { provide: LeadAssignmentService, useValue: {} },
         { provide: LeadAuditService, useValue: {} },
+        { provide: UsersService, useValue: {} },
       ],
     }).compile();
 
