@@ -7,6 +7,11 @@ export enum LeadAssignmentPositions {
   FRONTEND = 'frontend',
   PRODUCT_DESIGNER = 'product designer',
   AI_ML = 'ai/ml',
+
+  CYBERSECURITY = 'cybersecurity',
+  COMMUNITY_DIRECTOR = 'community director',
+  DATA_ANALYST = 'data analyst',
+  DEVOPS = 'devops',
 }
 
 export enum LeadAssignmentStatus {

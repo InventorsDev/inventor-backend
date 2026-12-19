@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  forwardRef,
   Inject,
   Injectable,
   InternalServerErrorException,
@@ -7,22 +8,43 @@ import {
 } from '@nestjs/common';
 import { createHash, randomBytes } from 'crypto';
 import mongoose, { type Model } from 'mongoose';
+import { UserRole } from 'src/shared/interfaces';
 import {
-  LeadCandidateStatus,
+  AuditLogActions,
   LeadInvitation,
   LeadInvitationStatus,
   type LeadAssignmentPositions,
-  type LeadCandidate,
+  type LeadCandidateDocument,
   type LeadInvitationDocument,
 } from 'src/shared/schema';
+import type { UserInviteDto } from 'src/users/dto/user-invite.dto';
+import { UsersService } from 'src/users/users.service';
 import { CandidateService } from './candidate.service';
+import { LeadAuditService } from './lead-audit.service';
+
+const INVITATION_EXPIRY_MS = 72 * 60 * 60 * 1000;
 
 export interface InviteVerifyTokenResponse {
   email: string;
   valid: boolean;
   invitationId: string;
+  candidateId: string;
   position: LeadAssignmentPositions;
   expiresAt: Date;
+  requiresRegistration: boolean;
+}
+
+export interface AcceptLeadInvitationResponse {
+  updated: boolean;
+  position: LeadAssignmentPositions;
+  accountActivated: boolean;
+}
+
+export interface DeclineLeadInvitationResponse {
+  updated: boolean;
+  position: LeadAssignmentPositions;
+  invitationDeleted: boolean;
+  pendingUserDeleted: boolean;
 }
 
 @Injectable()
@@ -32,6 +54,9 @@ export class LeadInvitationService {
     @Inject(LeadInvitation.name)
     private readonly leadInvitationRepo: Model<LeadInvitationDocument>,
     private readonly candidateService: CandidateService,
+    @Inject(forwardRef(() => UsersService))
+    private readonly usersService: UsersService,
+    private readonly leadAuditService: LeadAuditService,
   ) {}
 
   async generateInviteToken(candidateId: string): Promise<string> {
@@ -43,7 +68,7 @@ export class LeadInvitationService {
       await this.leadInvitationRepo.create({
         candidate: new mongoose.Types.ObjectId(candidateId),
         tokenHash,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        expiresAt: new Date(Date.now() + INVITATION_EXPIRY_MS),
       });
 
       return token;
@@ -62,11 +87,11 @@ export class LeadInvitationService {
 
     const invitation = await this.leadInvitationRepo
       .findOne({ tokenHash })
-      .populate<{ candidate: LeadCandidate }>('candidate');
+      .populate<{ candidate: LeadCandidateDocument }>('candidate');
 
-    this.logger.debug('fetched data for invitatino: ', invitation);
+    this.logger.debug('fetched data for invitation: ', invitation);
 
-    if (!invitation) {
+    if (!invitation || !invitation.candidate) {
       throw new BadRequestException('Invalid invitation');
     }
 
@@ -78,58 +103,110 @@ export class LeadInvitationService {
       throw new BadRequestException('Invitation is no longer valid');
     }
 
+    const requiresRegistration = await this.usersService.isPendingUser(
+      invitation.candidate.email,
+    );
+
     return {
       valid: true,
       email: invitation.candidate.email,
       invitationId: invitation._id.toString(),
+      candidateId: invitation.candidate._id.toString(),
       position: invitation.candidate.recommendedFor,
       expiresAt: invitation.expiresAt,
+      requiresRegistration,
     };
   }
 
-  async acceptInvitation(token: string) {
-    // verify token
+  async acceptInvitation(
+    token: string,
+    data: UserInviteDto,
+  ): Promise<AcceptLeadInvitationResponse> {
     const verifiedToken = await this.verifyToken(token);
-    // update lead invitation status
-    await this.leadInvitationRepo.updateOne(
-      { _id: verifiedToken.invitationId },
+    const now = new Date();
+
+    let actorId: string | undefined;
+    if (verifiedToken.requiresRegistration) {
+      const activatedUser = await this.usersService.activatePendingUserProfile(
+        verifiedToken.email,
+        data,
+        UserRole.USER,
+      );
+      actorId = activatedUser.userId;
+    }
+
+    const claimedInvitation = await this.leadInvitationRepo.findOneAndUpdate(
+      {
+        _id: new mongoose.Types.ObjectId(verifiedToken.invitationId),
+        status: LeadInvitationStatus.PENDING,
+      },
       {
         $set: {
           status: LeadInvitationStatus.ACCEPTED,
-          acceptedAt: new Date(),
+          acceptedAt: now,
         },
       },
+      { new: true },
     );
-    // update ALL candidate with [userId and position] to pending
-    const updatedNominatinos =
-      await this.candidateService.updateAllCandidateNominationsForRole(
-        verifiedToken.email,
-        verifiedToken.position,
-        LeadCandidateStatus.PENDING,
+
+    if (!claimedInvitation) {
+      throw new BadRequestException('Invitation is no longer valid');
+    }
+
+    const updated =
+      await this.candidateService.markCandidateInvitationAccepted(
+        verifiedToken.candidateId,
+        now,
       );
-    return { updated: updatedNominatinos, position: verifiedToken.position };
+
+    if (actorId) {
+      try {
+        await this.leadAuditService.createLog({
+          candidateId: verifiedToken.candidateId,
+          actorId,
+          action: AuditLogActions.INVITATION_ACCEPTED,
+          createdAt: now,
+        });
+      } catch (err) {
+        this.logger.error('failed to write invitation accepted audit log', err);
+      }
+    }
+
+    return {
+      updated,
+      position: verifiedToken.position,
+      accountActivated: verifiedToken.requiresRegistration,
+    };
   }
 
-  async declineInvitation(token: string) {
-    // verify token
+  async declineInvitation(
+    token: string,
+  ): Promise<DeclineLeadInvitationResponse> {
     const verifiedToken = await this.verifyToken(token);
-    // update lead invitation status
-    await this.leadInvitationRepo.updateOne(
-      { _id: verifiedToken.invitationId },
-      {
-        $set: {
-          status: LeadInvitationStatus.DECLINED,
-          declinedAt: new Date(),
-        },
-      },
-    );
-    // update ALL candidate with [userId and position] to pending
-    const updatedNominatinos =
-      await this.candidateService.updateAllCandidateNominationsForRole(
-        verifiedToken.email,
-        verifiedToken.position,
-        LeadCandidateStatus.WITHDRAWN,
+
+    const deleteResult = await this.leadInvitationRepo.deleteOne({
+      _id: new mongoose.Types.ObjectId(verifiedToken.invitationId),
+      status: LeadInvitationStatus.PENDING,
+    });
+
+    if (deleteResult.deletedCount === 0) {
+      throw new BadRequestException('Invitation is no longer valid');
+    }
+
+    const updated =
+      await this.candidateService.markCandidateInvitationDeclined(
+        verifiedToken.candidateId,
       );
-    return { updated: updatedNominatinos, position: verifiedToken.position };
+
+    const pendingUserDeleted = await this.usersService.deletePendingUser(
+      verifiedToken.email,
+    );
+
+    return {
+      updated,
+      position: verifiedToken.position,
+      invitationDeleted: true,
+      pendingUserDeleted,
+    };
   }
 }
